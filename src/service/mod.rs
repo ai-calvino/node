@@ -119,8 +119,13 @@ pub fn background(path: &Path, fingerprint: &str) -> Result<(), String> {
     super::handle(super::maintain(&machine, path, true))
 }
 
-pub fn wait(machine: &Machine, path: &Path, background: bool) -> Result<bool, String> {
-    for _ in 0..25 {
+pub fn wait_secs(
+    machine: &Machine,
+    path: &Path,
+    background: bool,
+    seconds: u64,
+) -> Result<bool, String> {
+    for _ in 0..seconds {
         sleep(Duration::from_secs(1));
         if !path.try_exists().map_err(|_| "无法检查机器凭据")? {
             return Ok(false);

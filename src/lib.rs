@@ -1,6 +1,7 @@
 //! Blocking machine enrollment API. Desktop callers should schedule calls off the UI thread.
 #[cfg(windows)]
 mod dpapi;
+pub mod runner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -19,6 +20,8 @@ struct Identity {
     server: String,
     id: String,
     token: String,
+    #[serde(default)]
+    workdir: Option<String>,
 }
 
 pub struct Machine {
@@ -33,13 +36,40 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct Task {
+    pub run: String,
+    pub cid: String,
+    pub engine: String,
+    pub text: String,
+    pub thread: Option<String>,
+    #[serde(rename = "leaseMs")]
+    pub lease_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskOutcome {
+    Done {
+        answer: String,
+        thread: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+    Cancelled,
+}
+
 #[derive(Deserialize)]
 pub struct Reply {
     pub state: String,
     pub name: Option<String>,
+    pub workdir: Option<String>,
     pub space: Option<String>,
     #[serde(rename = "lastSeen")]
     pub last_seen: Option<u64>,
+    pub task: Option<Task>,
+    pub active: Option<bool>,
+    pub accepted: Option<bool>,
     fingerprint: Option<String>,
 }
 
@@ -60,6 +90,25 @@ impl Error {
         }
         .into()
     }
+}
+
+pub fn check_workdir(path: &Path) -> Result<String, String> {
+    let resolved = fs::canonicalize(path).map_err(|_| "工作目录不存在或无法访问")?;
+    let info = fs::metadata(&resolved).map_err(|_| "无法读取工作目录信息")?;
+    if !info.is_dir() {
+        return Err("工作目录必须是已存在的文件夹".into());
+    }
+    let text = resolved
+        .to_str()
+        .ok_or("工作目录路径必须为有效的 UTF-8 字符")?
+        .trim();
+    if text.is_empty()
+        || text.len() > 512
+        || text.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("工作目录路径无效或过长（最多 512 字节）".into());
+    }
+    Ok(text.to_owned())
 }
 
 pub fn check_name(name: &str) -> Result<(), String> {
@@ -212,7 +261,7 @@ impl Machine {
             .send_json(body);
         match response {
             Ok(resp) if resp.status() == 200 => {
-                serde_json::from_reader(resp.into_reader().take(4096)).map_err(|_| Error::Denied)
+                serde_json::from_reader(resp.into_reader().take(65536)).map_err(|_| Error::Denied)
             }
             Err(ureq::Error::Status(403, resp)) if resp.content_type() == "application/json" => {
                 let reply: serde_json::Value =
@@ -233,9 +282,22 @@ impl Machine {
     fn request(&self, op: &str) -> Result<Reply, Error> {
         self.send(json!({"id":self.identity.id,"op":op}))
     }
-    pub fn claim(server: &str, name: &str, code: &str) -> Result<(Self, String), String> {
+    fn linked_body(&self, body: serde_json::Value, path: &Path) -> Result<Reply, Error> {
+        let result = self.send(body);
+        if matches!(result, Err(Error::Revoked)) {
+            self.clear(path).map_err(|_| Error::Storage)?;
+        }
+        result
+    }
+    pub fn claim(
+        server: &str,
+        name: &str,
+        code: &str,
+        workdir: &Path,
+    ) -> Result<(Self, String), String> {
         check_server(server)?;
         check_name(name)?;
+        let workdir = check_workdir(workdir)?;
         let (id, ticket) = code
             .split_once('.')
             .filter(|(id, ticket)| valid_room(id) && secret(ticket))
@@ -247,19 +309,26 @@ impl Machine {
                 server: server.to_owned(),
                 id: id.to_owned(),
                 token: entropy.iter().map(|b| format!("{b:02x}")).collect(),
+                workdir: Some(workdir.clone()),
             },
             http: agent(),
         };
         let reply = device
-            .send(json!({"op":"claim","id":id,"name":name,"ticket":ticket}))
+            .send(json!({"op":"claim","id":id,"name":name,"workdir":workdir,"ticket":ticket}))
             .map_err(|e| e.description())?;
-        if reply.state != "claimed" || reply.fingerprint.as_deref() != Some(&device.fingerprint()) {
-            return Err("服务器返回的机器指纹不匹配".into());
+        if reply.state != "claimed"
+            || reply.fingerprint.as_deref() != Some(&device.fingerprint())
+            || reply.workdir.as_deref() != Some(workdir.as_str())
+        {
+            return Err("服务器返回的机器指纹或工作目录不匹配".into());
         }
         Ok((device, reply.space.ok_or("没有收到空间名称")?))
     }
     pub fn server(&self) -> &str {
         &self.identity.server
+    }
+    pub fn workdir(&self) -> Option<&str> {
+        self.identity.workdir.as_deref()
     }
 
     /// Poll after the user has confirmed the target space locally. No credential is
@@ -305,6 +374,47 @@ impl Machine {
         }
         Ok(())
     }
+    pub fn poll_task(&self, path: &Path) -> Result<Option<Task>, Error> {
+        let reply = self.linked("pollTask", path)?;
+        if reply.state != "online" {
+            return Err(Error::Denied);
+        }
+        Ok(reply.task)
+    }
+    pub fn renew_task(&self, path: &Path, run: &str) -> Result<bool, Error> {
+        let reply = self.linked_body(
+            json!({"id": self.identity.id, "op": "renewTask", "run": run}),
+            path,
+        )?;
+        Ok(reply.active.unwrap_or(false))
+    }
+    pub fn finish_task(&self, path: &Path, run: &str, outcome: &TaskOutcome) -> Result<(), Error> {
+        let body = match outcome {
+            TaskOutcome::Done { answer, thread } => json!({
+                "id": self.identity.id,
+                "op": "finishTask",
+                "run": run,
+                "outcome": "done",
+                "answer": answer,
+                "thread": thread,
+            }),
+            TaskOutcome::Failed { error } => json!({
+                "id": self.identity.id,
+                "op": "finishTask",
+                "run": run,
+                "outcome": "failed",
+                "error": error,
+            }),
+            TaskOutcome::Cancelled => json!({
+                "id": self.identity.id,
+                "op": "finishTask",
+                "run": run,
+                "outcome": "cancelled",
+            }),
+        };
+        let _ = self.linked_body(body, path)?;
+        Ok(())
+    }
     pub fn status(&self, path: &Path) -> Result<Reply, Error> {
         self.linked("status", path)
     }
@@ -334,9 +444,11 @@ mod tests {
     }
     #[test]
     fn rejects_bad_inputs_before_network() {
+        let dir = env::temp_dir();
         for code in ["", "personal.x", "private_a.aaa"] {
-            assert!(Machine::claim("https://ai.calvino.top", "node", code).is_err())
+            assert!(Machine::claim("https://ai.calvino.top", "node", code, &dir).is_err())
         }
+        assert!(check_workdir(&dir.join("definitely-missing-calvino-dir-99999")).is_err());
     }
     #[test]
     fn credentials_never_overwrite_other_bindings() {
@@ -346,6 +458,7 @@ mod tests {
                 server: "https://ai.calvino.top".into(),
                 id: format!("private_{}", "a".repeat(36)),
                 token: "b".repeat(64),
+                workdir: Some("/tmp".into()),
             },
             http: agent(),
         };
