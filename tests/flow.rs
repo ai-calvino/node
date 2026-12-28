@@ -29,6 +29,7 @@ fn pair_reload_revoke() {
             ("status", "approved"),
             ("heartbeat", "online"),
             ("status", "online"),
+            ("status", "online"),
             ("heartbeat", "revoked"),
         ] {
             let mut stream = loop {
@@ -73,7 +74,7 @@ fn pair_reload_revoke() {
             } else {
                 (
                     "200 OK",
-                    json!({"state":state,"space":"Demo","name":"demo","fingerprint":&hash[..16]}),
+                    json!({"state":state,"space":"Demo","name":"demo","fingerprint":&hash[..16],"lastSeen":12345}),
                 )
             };
             let body = reply.to_string();
@@ -85,6 +86,7 @@ fn pair_reload_revoke() {
             .arg("node")
             .args(args)
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("LOCALAPPDATA", &home)
             .env("USERPROFILE", &home)
             .stdin(Stdio::piped())
@@ -100,11 +102,40 @@ fn pair_reload_revoke() {
             .unwrap();
         child.wait_with_output().unwrap()
     };
+    assert!(!invoke(&["service", "install"], "").status.success());
+    assert!(
+        !invoke(&["join", "--name", "--once", "--server", &address], "")
+            .status
+            .success()
+    );
     let joined = invoke(
         &["join", "--server", &address, "--once"],
         &format!("{code}\nyes\n"),
     );
     assert!(joined.status.success(), "{joined:?}");
+    assert!(
+        invoke(&["run", "--background", "0000000000000000"], "")
+            .status
+            .success()
+    );
+    let result = invoke(&["status", "--json"], "");
+    assert!(result.status.success(), "{result:?}");
+    let status: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(status["state"], "online");
+    assert_eq!(status["lastSeen"], 12345);
+    assert_eq!(status["fingerprint"].as_str().unwrap().len(), 16);
+    assert_eq!(status.as_object().unwrap().len(), 6);
+    assert!(!status.to_string().contains("private_"));
+    #[cfg(target_os = "linux")]
+    {
+        let dir = home.join(".config/systemd/user");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("calvino-node.service");
+        fs::write(&file, "custom").unwrap();
+        assert!(!invoke(&["service", "install"], "").status.success());
+        assert!(!invoke(&["service", "uninstall"], "").status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "custom");
+    }
     let status = invoke(&["status"], "");
     assert!(
         String::from_utf8_lossy(&status.stdout).contains("online"),

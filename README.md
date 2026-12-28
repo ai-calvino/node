@@ -4,10 +4,10 @@
 
 ## 安装
 
-从 [Node 构建记录](https://github.com/ai-calvino/node/actions/workflows/node.yml) 选择 main 上通过的提交，下载匹配系统的构建产物，解压外层 ZIP。下载需要仓库读取权限。这些是测试用构建，尚未完成桌面签名和公证。也可以在本仓使用稳定版 Rust 执行 `cargo build --release --locked`。
+登录 GitHub 后，从 [Node 构建记录](https://github.com/ai-calvino/node/actions/workflows/node.yml) 选择 main 分支上通过验证的提交，下载匹配系统的构建产物，解压外层 ZIP。这些是测试用构建，尚未完成桌面签名和公证。
 
 - Linux x86-64 选择 `calvino-linux-x64`。执行 `tar -xzf calvino-linux-x64.tgz` 和 `install -Dm755 calvino ~/.local/bin/calvino`。确保该目录在 PATH 中。
-- Windows x64 选择 `calvino-windows-x64`，在解压目录用 `.\calvino.exe` 替代下文的 `calvino`。
+- Windows x64 选择 `calvino-windows-x64`，把 calvino.exe 放在当前用户的固定目录中，在该目录打开 PowerShell，用 `.\calvino.exe` 替代下文的 `calvino`。
 - macOS 按处理器选择 `calvino-macos-arm64` 或 `calvino-macos-x64`。解压内层 tgz 后使用 `./calvino`。如系统阻止运行，请在本机从源码构建。
 
 ## 接入与解除
@@ -18,7 +18,24 @@
 4. 保持进程运行。每 25 秒发送一次心跳。按 Ctrl+C 停止，75 秒无心跳后服务显示离线。使用 `calvino node run` 重连，使用 `calvino node status` 检查状态。
 5. 本机执行 `calvino node leave` 或管理员从网页解绑。离线机器在下次联系服务时清理失效身份。断网时本机无法确认服务器撤销，请在网页检查绑定状态。
 
-Linux 可以在 join 时加 `--once`，完成首次心跳后退出。将 [用户服务](systemd/calvino-node.service) 安装到 `~/.config/systemd/user/`，执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now calvino-node.service`。停用时执行 `systemctl --user disable --now calvino-node.service`。服务生命周期遵循机器现有的用户会话策略。
+## 登录后自动连接
+
+三端都可以选择后台运行。请以绑定机器的普通用户操作，先将程序放入只有自己或系统管理员可写的固定目录。运行 `calvino --version` 查看版本和架构，`calvino node --help` 应列出 service 命令。
+
+1. 首次配对在网页命令末尾加 `--once`，首次心跳成功后自动退出。已配对且正在前台运行时，先按 Ctrl+C，无需重复配对。
+2. 运行 `calvino node service install`，立即启动，并在当前用户下次登录时自动连接。此后可关闭终端。
+3. 运行 `calvino node service status`，离线查看自启动配置和本机心跳进程（包括前台进程）。运行 `calvino node status` 查看服务端状态。进程运行中也可能暂时断网，网络恢复后会自动重试。
+4. 运行 `calvino node service uninstall` 停用后台连接并保留绑定。要同时解绑，再执行 `calvino node leave`。更换程序路径或升级前，请先停用，换好文件后重新安装。
+
+| 平台 | 当前用户的自启动位置 | 使用条件 |
+| --- | --- | --- |
+| Linux | `$XDG_CONFIG_HOME/systemd/user/calvino-node.service`，默认在 `~/.config` 下 | 需要 systemd 用户会话。旧版手动安装的同名服务需先禁用并移走配置 |
+| macOS | `~/Library/LaunchAgents/top.calvino.node.plist` | 在已登录图形桌面的终端中安装，使用 launchd 管理 |
+| Windows | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `CalvinoNode` 值 | 使用当前用户的登录启动项，卸载后后台进程在当前请求结束后退出 |
+
+自启动记录仅包含本机程序路径、运行参数和绑定指纹，不含配对码或令牌。解绑或网页撤销后，原配置不会连接新绑定。此时仍可执行 `service uninstall` 清理配置。新绑定如需自启动，请重新安装。用户注销后是否继续运行取决于系统会话策略。
+
+自动化可用 `calvino node status --json` 获取 `server`、`space`、`name`、`fingerprint`、`state` 和 `lastSeen`（Unix 毫秒或 null）。服务端明确撤销时清除本地凭据并输出 `{"state":"revoked"}`。无本地身份或网络故障时退出码非零，错误写到标准错误流。
 
 ## 共用库
 
@@ -26,4 +43,22 @@ Linux 可以在 join 时加 `--once`，完成首次心跳后退出。将 [用户
 
 Linux 文件位于 `~/.local/state/calvino-node/identity.json`，macOS 位于 `~/Library/Application Support/Calvino/Node/identity.json`，目录和文件权限分别为 0700、0600。Windows 使用当前用户 DPAPI，保存在 `%LOCALAPPDATA%\Calvino\Node\identity.dpapi`。请勿复制身份文件或随磁盘镜像分发。
 
-原生测试运行 `cargo test --locked`。调试构建允许本机回环测试端点。若同级检出了 calvino-auth 和 sandbox 并安装其依赖，可在 `cargo build --locked` 后运行 `bun tests/pairing.ts`，使用真实的授权处理函数和临时内存数据验证双向解绑。
+## 从源码构建和测试
+
+安装稳定版 Rust，在终端中运行以下命令。编译和 Rust 测试可以在本仓库独立完成，无需 Calvino 账号。
+
+```console
+git clone https://github.com/ai-calvino/node.git
+cd node
+cargo test --locked
+cargo build --release --locked
+cargo run --release --locked -- node --help
+```
+
+可执行文件位于 `target/release/calvino`，Windows 下为 `target/release/calvino.exe`。实际接入需要 Calvino 空间管理员提供配对码。发布构建仅允许连接受支持的 Calvino HTTPS 站点。
+
+调试构建允许本机回环测试端点。若同级检出了 calvino-auth 和 sandbox 并安装其依赖，可在 `cargo build --locked` 后运行 `bun tests/pairing.ts`，使用真实的授权处理函数和临时内存数据验证双向解绑。
+
+## 许可证
+
+本仓库中的 Node CLI 和 Rust 库采用 [Apache License 2.0](LICENSE)。

@@ -1,3 +1,4 @@
+mod service;
 use calvino_node::{self as machine, Error, Machine};
 use std::{
     env,
@@ -13,27 +14,30 @@ use std::{
 const HELP: &str = "Calvino Node · Linux / Windows / macOS
   calvino node join --server https://<host> [--name NAME] [--once]
   calvino node run
-  calvino node status
+  calvino node status [--json]
+  calvino node service install|status|uninstall
   calvino node leave
+  calvino --version
 在空间设置 → 运行环境获取一次性配对码。join 默认在前台保持在线。
---once 完成绑定后退出，适合使用 systemd 的主机。";
+--once 完成绑定后退出。可随后用 service install 在当前用户登录时启动心跳。";
 
-fn join(args: &[String]) -> Result<(), String> {
+fn join(args: &[&str]) -> Result<(), String> {
     let mut server = None;
-    let mut name = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    let mut name = None;
     let mut once = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--server" if server.is_none() => {
-                server = Some(args.next().ok_or(HELP)?.trim_end_matches('/'))
-            }
-            "--name" => name = args.next().ok_or(HELP)?.to_owned(),
-            "--once" => once = true,
+        let mut value = || args.next().filter(|v| !v.starts_with('-')).ok_or(HELP);
+        match *arg {
+            "--server" if server.is_none() => server = Some(value()?.trim_end_matches('/')),
+            "--name" if name.is_none() => name = Some((*value()?).to_owned()),
+            "--once" if !once => once = true,
             _ => return Err(HELP.into()),
         }
     }
     let server = server.ok_or("请使用空间设置提供的 --server 地址")?;
+    let name = name.unwrap_or_else(|| format!("{}-{}", env::consts::OS, env::consts::ARCH));
+    machine::check_name(&name)?;
     machine::check_server(server)?;
     let path = machine::identity_path()?;
     if path.exists() {
@@ -61,9 +65,11 @@ fn join(args: &[String]) -> Result<(), String> {
         let _ = machine.cancel();
         return Err("已取消本次接入".into());
     }
+    println!("正在等待网页管理员确认指纹…");
     let start = Instant::now();
     while !machine.activate(&path)? {
         if start.elapsed() > Duration::from_secs(300) {
+            let _ = machine.cancel();
             return Err("配对超时，请重新生成配对码".into());
         }
         sleep(Duration::from_secs(3))
@@ -73,18 +79,28 @@ fn join(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     println!("正在前台发送心跳，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。");
-    sleep(Duration::from_secs(25));
-    handle(maintain(&machine, &path))
+    foreground(&machine, &path, true)
 }
 
-fn maintain(machine: &Machine, path: &Path) -> Result<(), Error> {
+fn foreground(machine: &Machine, path: &Path, just_joined: bool) -> Result<(), String> {
+    let _lock = service::runner_lock(path)?
+        .ok_or("已有心跳进程运行，请使用 calvino node service status 检查")?;
+    if just_joined && !service::wait(machine, path, false)? {
+        return Ok(());
+    }
+    handle(maintain(machine, path, false))
+}
+
+fn maintain(machine: &Machine, path: &Path, background: bool) -> Result<(), Error> {
     loop {
         match machine.heartbeat(path) {
             Ok(()) => {}
             Err(Error::Unavailable) => eprintln!("暂时无法连接，稍后重试。"),
             Err(e) => return Err(e),
         }
-        sleep(Duration::from_secs(25));
+        if !service::wait(machine, path, background).map_err(|_| Error::Storage)? {
+            return Ok(());
+        }
     }
 }
 
@@ -101,10 +117,29 @@ fn handle(result: Result<(), Error>) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.is_empty()
-        || matches!(args[0].as_str(), "help" | "--help" | "-h")
-        || (args[0] == "node" && (args.len() == 1 || args[1] == "--help"))
-    {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if matches!(
+        args.as_slice(),
+        ["--version" | "-V"] | ["node", "--version"]
+    ) {
+        println!(
+            "calvino {} ({} {})",
+            env!("CARGO_PKG_VERSION"),
+            env::consts::OS,
+            env::consts::ARCH
+        );
+        return Ok(());
+    }
+    if matches!(
+        args.as_slice(),
+        [] | ["node" | "help" | "--help" | "-h"]
+            | ["node", "help" | "-h" | "--help"]
+            | [
+                "node",
+                "join" | "status" | "service" | "run" | "leave",
+                "-h" | "--help"
+            ]
+    ) {
         println!("{HELP}");
         return Ok(());
     }
@@ -114,13 +149,36 @@ fn run() -> Result<(), String> {
     if args[1] == "join" {
         return join(&args[2..]);
     }
-    if args.len() != 2 {
-        return Err(HELP.into());
+    match args.as_slice() {
+        [_, "service", action @ ("install" | "status" | "uninstall")] => {
+            return service::manage(action, &machine::identity_path()?);
+        }
+        [_, "run", "--background", fingerprint] => {
+            return service::background(&machine::identity_path()?, fingerprint);
+        }
+        [_, "run" | "leave" | "status"] | [_, "status", "--json"] => {}
+        _ => return Err(HELP.into()),
     }
     let path = machine::identity_path()?;
     let machine = Machine::load(&path)?;
-    handle(match args[1].as_str() {
-        "run" => maintain(&machine, &path),
+    handle(match args[1] {
+        "run" => return foreground(&machine, &path, false),
+        "status" if args.len() == 3 => {
+            let result = machine.status(&path);
+            match result {
+                Ok(reply) => println!(
+                    "{}",
+                    serde_json::json!({
+                        "server": machine.server(), "space": reply.space, "name": reply.name,
+                        "fingerprint": machine.fingerprint(), "state": reply.state,
+                        "lastSeen": reply.last_seen
+                    })
+                ),
+                Err(Error::Revoked) => println!("{}", serde_json::json!({"state":"revoked"})),
+                Err(e) => return Err(e.description()),
+            }
+            Ok(())
+        }
         "status" => machine.status(&path).map(|reply| {
             println!(
                 "服务 {}\n空间 {:?}\n机器 {:?}\n指纹 {}\n状态 {}",

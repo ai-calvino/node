@@ -2,6 +2,9 @@
 name = "calvino-node"
 version = "0.1.0"
 edition = "2024"
+description = "Rust CLI and library for connecting Linux, macOS and Windows machines to Calvino Family spaces"
+license = "Apache-2.0"
+repository = "https://github.com/ai-calvino/node"
 publish = false
 
 [[bin]]
@@ -17,7 +20,7 @@ rpassword = "7"
 getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Registry"] }
 
 [profile.release]
 strip = true

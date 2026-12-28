@@ -3,4 +3,5 @@
 *.key
 *.pem
 identity.json
+identity.dpapi
 *.tgz

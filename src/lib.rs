@@ -38,6 +38,8 @@ pub struct Reply {
     pub state: String,
     pub name: Option<String>,
     pub space: Option<String>,
+    #[serde(rename = "lastSeen")]
+    pub last_seen: Option<u64>,
     fingerprint: Option<String>,
 }
 
@@ -51,7 +53,7 @@ pub enum Error {
 impl Error {
     pub fn description(&self) -> String {
         match self {
-            Self::Storage => "无法清除本地凭据，请检查文件权限",
+            Self::Storage => "无法访问或清理本地凭据，请检查文件权限",
             Self::Revoked => "授权已撤销、无效或配对已过期",
             Self::Unavailable => "暂时无法联系 Calvino，请检查网络和服务地址",
             Self::Denied => "服务器拒绝了本次操作，请检查配对码和机器状态",
@@ -60,6 +62,20 @@ impl Error {
     }
 }
 
+pub fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(
+            "机器名称须以字母或数字开头，仅可包含字母、数字、点、下划线和连字符，最多 63 位".into(),
+        );
+    }
+    Ok(())
+}
 fn valid_room(id: &str) -> bool {
     id.strip_prefix("private_").is_some_and(|s| {
         (36..=64).contains(&s.len())
@@ -219,18 +235,7 @@ impl Machine {
     }
     pub fn claim(server: &str, name: &str, code: &str) -> Result<(Self, String), String> {
         check_server(server)?;
-        if name.is_empty()
-            || name.len() > 63
-            || !name.as_bytes()[0].is_ascii_alphanumeric()
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
-            return Err(
-                "机器名称须以字母或数字开头，仅可包含字母、数字、点、下划线和连字符，最多 63 位"
-                    .into(),
-            );
-        }
+        check_name(name)?;
         let (id, ticket) = code
             .split_once('.')
             .filter(|(id, ticket)| valid_room(id) && secret(ticket))
@@ -271,7 +276,13 @@ impl Machine {
             let _ = self.cancel();
             return Err(e);
         }
-        self.heartbeat(path).map_err(|e| e.description())?;
+        self.heartbeat(path).map_err(|e| match e {
+            Error::Unavailable => {
+                "已保存本机凭据，但首次心跳未确认。请在配对码过期前运行 calvino node run 重试。"
+                    .to_owned()
+            }
+            other => other.description(),
+        })?;
         Ok(true)
     }
 
