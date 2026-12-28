@@ -21,11 +21,13 @@ dependencies = [
 name = "calvino-node"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "rpassword",
  "serde",
  "serde_json",
  "sha2",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

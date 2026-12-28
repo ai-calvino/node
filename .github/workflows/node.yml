@@ -10,6 +10,12 @@ jobs:
         include:
           - os: ubuntu-24.04
             name: linux-x64
+          - os: windows-2025
+            name: windows-x64
+          - os: macos-15
+            name: macos-arm64
+          - os: macos-15-intel
+            name: macos-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:

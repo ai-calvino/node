@@ -1,22 +1,28 @@
+//! Blocking machine enrollment API. Desktop callers should schedule calls off the UI thread.
+#[cfg(windows)]
+mod dpapi;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     env,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    thread::sleep,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Serialize, Deserialize)]
-pub struct Machine {
+struct Identity {
     server: String,
     id: String,
     token: String,
-    #[serde(skip, default = "agent")]
+}
+
+pub struct Machine {
+    identity: Identity,
     http: ureq::Agent,
 }
 
@@ -29,25 +35,23 @@ fn agent() -> ureq::Agent {
 
 #[derive(Deserialize)]
 pub struct Reply {
-    state: String,
-    name: Option<String>,
-    space: Option<String>,
+    pub state: String,
+    pub name: Option<String>,
+    pub space: Option<String>,
     fingerprint: Option<String>,
 }
 
-pub enum Mode {
-    Run,
-    Status,
-    Leave,
-}
+#[derive(Debug, PartialEq)]
 pub enum Error {
+    Storage,
     Revoked,
     Unavailable,
     Denied,
 }
 impl Error {
-    fn description(&self) -> String {
+    pub fn description(&self) -> String {
         match self {
+            Self::Storage => "无法清除本地凭据，请检查文件权限",
             Self::Revoked => "授权已撤销、无效或配对已过期",
             Self::Unavailable => "暂时无法联系 Calvino，请检查网络和服务地址",
             Self::Denied => "服务器拒绝了本次操作，请检查配对码和机器状态",
@@ -93,50 +97,80 @@ pub fn check_server(server: &str) -> Result<(), String> {
 }
 
 pub fn identity_path() -> Result<PathBuf, String> {
-    let home = env::var_os("HOME").ok_or("缺少 HOME")?;
-    let dir = PathBuf::from(home).join(".local/state/calvino-node");
-    DirBuilder::new()
+    #[cfg(windows)]
+    let dir =
+        PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("缺少 LOCALAPPDATA")?).join("Calvino/Node");
+    #[cfg(unix)]
+    let home = PathBuf::from(env::var_os("HOME").ok_or("缺少 HOME")?);
+    #[cfg(target_os = "macos")]
+    let dir = home.join("Library/Application Support/Calvino/Node");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let dir = home.join(".local/state/calvino-node");
+    if !dir.is_absolute() {
+        return Err("配置目录必须使用绝对路径".into());
+    }
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
         .recursive(true)
-        .mode(0o700)
         .create(&dir)
         .map_err(|_| "无法创建机器配置目录")?;
     let info = dir.symlink_metadata().map_err(|_| "无法访问机器配置目录")?;
-    if !info.is_dir() || info.permissions().mode() & 0o077 != 0 {
+    if !info.is_dir() {
+        return Err("机器配置目录无效".into());
+    }
+    #[cfg(unix)]
+    if info.permissions().mode() & 0o077 != 0 {
         return Err("机器配置目录必须是当前用户的私有目录，权限 0700".into());
     }
-    Ok(dir.join("identity.json"))
+    Ok(dir.join(if cfg!(windows) {
+        "identity.dpapi"
+    } else {
+        "identity.json"
+    }))
 }
 
 impl Machine {
     pub fn fingerprint(&self) -> String {
-        format!("{:x}", Sha256::digest(self.token.as_bytes()))[..16].to_string()
+        format!("{:x}", Sha256::digest(self.identity.token.as_bytes()))[..16].to_string()
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let metadata = path
             .symlink_metadata()
             .map_err(|_| "没有本机配对信息，请先运行 calvino node join")?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o077 != 0
-            || metadata.len() > 2048
-        {
+        if !metadata.is_file() || metadata.len() > 8192 {
+            return Err("机器凭据文件无效".into());
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err("机器凭据必须是私有的普通文件，权限 0600".into());
         }
-        let device: Machine =
-            serde_json::from_slice(&fs::read(path).map_err(|_| "读取机器凭据失败")?)
-                .map_err(|_| "机器凭据格式无效")?;
-        check_server(&device.server)?;
-        if !valid_room(&device.id) || !secret(&device.token) {
+        let data = fs::read(path).map_err(|_| "读取机器凭据失败")?;
+        #[cfg(windows)]
+        let data = dpapi::unprotect(&data)?;
+        let identity: Identity = serde_json::from_slice(&data).map_err(|_| "机器凭据格式无效")?;
+        let device = Self {
+            identity,
+            http: agent(),
+        };
+        check_server(&device.identity.server)?;
+        if !valid_room(&device.identity.id) || !secret(&device.identity.token) {
             return Err("机器凭据无效".into());
         }
         Ok(device)
     }
     fn save(&self, path: &Path) -> Result<(), String> {
-        let data = serde_json::to_vec(self).map_err(|_| "无法保存机器凭据")?;
-        let mut file = OpenOptions::new()
+        let data = serde_json::to_vec(&self.identity).map_err(|_| "无法保存机器凭据")?;
+        #[cfg(windows)]
+        let data = dpapi::protect(&data)?;
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
             .write(true)
             .create_new(true)
-            .mode(0o600)
             .open(path)
             .map_err(|_| "无法写入凭据，请检查权限和已有绑定")?;
         if file.write_all(&data).and_then(|_| file.sync_all()).is_err() {
@@ -149,7 +183,7 @@ impl Machine {
         if !path.exists() {
             return Ok(());
         }
-        if Self::load(path)?.token == self.token {
+        if Self::load(path)?.identity.token == self.identity.token {
             fs::remove_file(path).map_err(|_| "清除本地凭据失败")?;
         }
         Ok(())
@@ -157,15 +191,22 @@ impl Machine {
     fn send(&self, body: serde_json::Value) -> Result<Reply, Error> {
         let response = self
             .http
-            .post(&format!("{}/api/family/node", self.server))
-            .set("Authorization", &format!("Bearer {}", self.token))
+            .post(&format!("{}/api/family/node", self.identity.server))
+            .set("Authorization", &format!("Bearer {}", self.identity.token))
             .send_json(body);
         match response {
             Ok(resp) if resp.status() == 200 => {
                 serde_json::from_reader(resp.into_reader().take(4096)).map_err(|_| Error::Denied)
             }
             Err(ureq::Error::Status(403, resp)) if resp.content_type() == "application/json" => {
-                Err(Error::Revoked)
+                let reply: serde_json::Value =
+                    serde_json::from_reader(resp.into_reader().take(4096))
+                        .map_err(|_| Error::Denied)?;
+                if reply["status"] == 403 {
+                    Err(Error::Revoked)
+                } else {
+                    Err(Error::Denied)
+                }
             }
             Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(429 | 500..=599, _)) => {
                 Err(Error::Unavailable)
@@ -173,8 +214,8 @@ impl Machine {
             _ => Err(Error::Denied),
         }
     }
-    pub fn request(&self, op: &str) -> Result<Reply, Error> {
-        self.send(json!({"id":self.id,"op":op}))
+    fn request(&self, op: &str) -> Result<Reply, Error> {
+        self.send(json!({"id":self.identity.id,"op":op}))
     }
     pub fn claim(server: &str, name: &str, code: &str) -> Result<(Self, String), String> {
         check_server(server)?;
@@ -195,13 +236,13 @@ impl Machine {
             .filter(|(id, ticket)| valid_room(id) && secret(ticket))
             .ok_or("配对码格式无效")?;
         let mut entropy = [0u8; 32];
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut entropy))
-            .map_err(|_| "设备随机源不可用")?;
+        getrandom::getrandom(&mut entropy).map_err(|_| "设备随机源不可用")?;
         let device = Self {
-            server: server.to_owned(),
-            id: id.to_owned(),
-            token: entropy.iter().map(|b| format!("{b:02x}")).collect(),
+            identity: Identity {
+                server: server.to_owned(),
+                id: id.to_owned(),
+                token: entropy.iter().map(|b| format!("{b:02x}")).collect(),
+            },
             http: agent(),
         };
         let reply = device
@@ -212,77 +253,55 @@ impl Machine {
         }
         Ok((device, reply.space.ok_or("没有收到空间名称")?))
     }
-    pub fn activate(&self, path: &Path, once: bool) -> Result<(), String> {
-        let start = Instant::now();
-        loop {
-            match self.request("status") {
-                Ok(r) if r.state == "approved" => break,
-                Ok(r) if r.state == "claimed" => {}
-                Err(Error::Unavailable) => {}
-                Err(e) => return Err(e.description()),
-                _ => return Err("未知配对状态".into()),
-            }
-            if start.elapsed() > Duration::from_secs(300) {
-                return Err("配对超时，请重新生成配对码".into());
-            }
-            sleep(Duration::from_secs(3))
+    pub fn server(&self) -> &str {
+        &self.identity.server
+    }
+
+    /// Poll after the user has confirmed the target space locally. No credential is
+    /// persisted until the administrator has also verified the fingerprint.
+    pub fn activate(&self, path: &Path) -> Result<bool, String> {
+        match self.request("status") {
+            Ok(r) if r.state == "approved" => {}
+            Ok(r) if r.state == "claimed" => return Ok(false),
+            Err(Error::Unavailable) => return Ok(false),
+            Err(e) => return Err(e.description()),
+            _ => return Err("未知配对状态".into()),
         }
         if let Err(e) = self.save(path) {
-            let _ = self.request("leave");
+            let _ = self.cancel();
             return Err(e);
         }
-        let first = self.request("heartbeat").map_err(|e| e.description())?;
-        if first.state != "online" {
-            return Err("未确认首个心跳，请运行 calvino node status".into());
-        }
-        println!("机器已上线。");
-        if once {
-            return Ok(());
-        }
-        println!("正在前台发送心跳，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。");
-        sleep(Duration::from_secs(25));
-        self.execute(Mode::Run, path)
+        self.heartbeat(path).map_err(|e| e.description())?;
+        Ok(true)
     }
-    pub fn execute(&self, mode: Mode, path: &Path) -> Result<(), String> {
-        let op = match mode {
-            Mode::Run => "heartbeat",
-            Mode::Status => "status",
-            Mode::Leave => "leave",
-        };
-        loop {
-            match self.request(op) {
-                Ok(reply) => match mode {
-                    Mode::Leave if reply.state == "empty" => {
-                        self.clear(path)?;
-                        println!("已解绑并清除本机凭据。");
-                        return Ok(());
-                    }
-                    Mode::Status => {
-                        println!(
-                            "服务 {}\n空间 {:?}\n机器 {:?}\n指纹 {}\n状态 {}",
-                            self.server,
-                            reply.space.unwrap_or_default(),
-                            reply.name.unwrap_or_default(),
-                            self.fingerprint(),
-                            reply.state
-                        );
-                        return Ok(());
-                    }
-                    Mode::Run if reply.state == "online" => {}
-                    _ => return Err("服务响应与当前操作不匹配".into()),
-                },
-                Err(Error::Revoked) => {
-                    self.clear(path)?;
-                    println!("机器已失去授权，已清除本机凭据。");
-                    return Ok(());
-                }
-                Err(Error::Unavailable) if matches!(mode, Mode::Run) => {
-                    eprintln!("暂时无法连接，稍后重试。")
-                }
-                Err(e) => return Err(e.description()),
-            }
-            sleep(Duration::from_secs(25))
+
+    pub fn cancel(&self) -> Result<(), Error> {
+        if self.request("leave")?.state != "empty" {
+            return Err(Error::Denied);
         }
+        Ok(())
+    }
+    fn linked(&self, op: &str, path: &Path) -> Result<Reply, Error> {
+        let result = self.request(op);
+        if matches!(result, Err(Error::Revoked)) {
+            self.clear(path).map_err(|_| Error::Storage)?;
+        }
+        result
+    }
+    pub fn heartbeat(&self, path: &Path) -> Result<(), Error> {
+        if self.linked("heartbeat", path)?.state != "online" {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn status(&self, path: &Path) -> Result<Reply, Error> {
+        self.linked("status", path)
+    }
+    pub fn leave(&self, path: &Path) -> Result<(), Error> {
+        if self.linked("leave", path)?.state != "empty" {
+            return Err(Error::Denied);
+        }
+        self.clear(path).map_err(|_| Error::Storage)
     }
 }
 #[cfg(test)]
@@ -312,20 +331,36 @@ mod tests {
     fn credentials_never_overwrite_other_bindings() {
         let file = env::temp_dir().join(format!("calvino-{}-test", std::process::id()));
         let machine = Machine {
-            server: "https://ai.calvino.top".into(),
-            id: format!("private_{}", "a".repeat(36)),
-            token: "b".repeat(64),
+            identity: Identity {
+                server: "https://ai.calvino.top".into(),
+                id: format!("private_{}", "a".repeat(36)),
+                token: "b".repeat(64),
+            },
             http: agent(),
         };
         machine.save(&file).unwrap();
+        #[cfg(windows)]
+        assert!(
+            !fs::read(&file)
+                .unwrap()
+                .windows(64)
+                .any(|w| w == machine.identity.token.as_bytes())
+        );
+        #[cfg(unix)]
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert!(machine.save(&file).is_err());
         assert_eq!(
             Machine::load(&file).unwrap().fingerprint(),
             machine.fingerprint()
         );
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Machine::load(&file).is_err());
-        fs::remove_file(file).unwrap()
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(Machine::load(&file).is_err());
+        }
+        machine
+            .clear(&file)
+            .unwrap_or_else(|_| fs::remove_file(&file).unwrap());
+        assert!(!file.exists())
     }
 }

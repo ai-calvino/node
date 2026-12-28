@@ -1,12 +1,16 @@
-mod machine;
-use machine::{Machine, Mode};
+use calvino_node::{self as machine, Error, Machine};
 use std::{
     env,
     io::{self, IsTerminal, Write},
     process::ExitCode,
 };
+use std::{
+    path::Path,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
-const HELP: &str = "Calvino Node · Linux
+const HELP: &str = "Calvino Node · Linux / Windows / macOS
   calvino node join --server https://<host> [--name NAME] [--once]
   calvino node run
   calvino node status
@@ -16,7 +20,7 @@ const HELP: &str = "Calvino Node · Linux
 
 fn join(args: &[String]) -> Result<(), String> {
     let mut server = None;
-    let mut name = format!("linux-{}", env::consts::ARCH);
+    let mut name = format!("{}-{}", env::consts::OS, env::consts::ARCH);
     let mut once = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -54,10 +58,45 @@ fn join(args: &[String]) -> Result<(), String> {
     io::stdout().flush().map_err(|_| "终端不可写")?;
     input.clear();
     if io::stdin().read_line(&mut input).is_err() || input.trim() != "yes" {
-        let _ = machine.request("leave");
+        let _ = machine.cancel();
         return Err("已取消本次接入".into());
     }
-    machine.activate(&path, once)
+    let start = Instant::now();
+    while !machine.activate(&path)? {
+        if start.elapsed() > Duration::from_secs(300) {
+            return Err("配对超时，请重新生成配对码".into());
+        }
+        sleep(Duration::from_secs(3))
+    }
+    println!("机器已上线。");
+    if once {
+        return Ok(());
+    }
+    println!("正在前台发送心跳，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。");
+    sleep(Duration::from_secs(25));
+    handle(maintain(&machine, &path))
+}
+
+fn maintain(machine: &Machine, path: &Path) -> Result<(), Error> {
+    loop {
+        match machine.heartbeat(path) {
+            Ok(()) => {}
+            Err(Error::Unavailable) => eprintln!("暂时无法连接，稍后重试。"),
+            Err(e) => return Err(e),
+        }
+        sleep(Duration::from_secs(25));
+    }
+}
+
+fn handle(result: Result<(), Error>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(Error::Revoked) => {
+            println!("机器已失去授权，已清除本机凭据。");
+            Ok(())
+        }
+        Err(e) => Err(e.description()),
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -78,14 +117,25 @@ fn run() -> Result<(), String> {
     if args.len() != 2 {
         return Err(HELP.into());
     }
-    let mode = match args[1].as_str() {
-        "run" => Mode::Run,
-        "status" => Mode::Status,
-        "leave" => Mode::Leave,
-        _ => return Err(HELP.into()),
-    };
     let path = machine::identity_path()?;
-    Machine::load(&path)?.execute(mode, &path)
+    let machine = Machine::load(&path)?;
+    handle(match args[1].as_str() {
+        "run" => maintain(&machine, &path),
+        "status" => machine.status(&path).map(|reply| {
+            println!(
+                "服务 {}\n空间 {:?}\n机器 {:?}\n指纹 {}\n状态 {}",
+                machine.server(),
+                reply.space.unwrap_or_default(),
+                reply.name.unwrap_or_default(),
+                machine.fingerprint(),
+                reply.state
+            );
+        }),
+        "leave" => machine
+            .leave(&path)
+            .map(|_| println!("已解绑并清除本机凭据。")),
+        _ => return Err(HELP.into()),
+    })
 }
 
 fn main() -> ExitCode {

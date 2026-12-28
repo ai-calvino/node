@@ -31,7 +31,7 @@ const server = Bun.serve({
 })
 const url = server.url.origin
 const exe = join(import.meta.dir,'../target/debug/calvino'+(process.platform==='win32'?'.exe':''))
-const state = join(home,'.local/state/calvino-node/identity.json')
+const state = join(home,process.platform==='win32'?'Calvino/Node/identity.dpapi':process.platform==='darwin'?'Library/Application Support/Calvino/Node/identity.json':'.local/state/calvino-node/identity.json')
 async function cli(args:string[],input=''){
   const proc=Bun.spawn([exe,'node',...args], {
     env:{...process.env,HOME:home,USERPROFILE:home,LOCALAPPDATA:home},
