@@ -102,10 +102,7 @@ pub fn check_workdir(path: &Path) -> Result<String, String> {
         .to_str()
         .ok_or("工作目录路径必须为有效的 UTF-8 字符")?
         .trim();
-    if text.is_empty()
-        || text.len() > 512
-        || text.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    if text.is_empty() || text.len() > 512 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("工作目录路径无效或过长（最多 512 字节）".into());
     }
     Ok(text.to_owned())

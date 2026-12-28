@@ -66,7 +66,9 @@ fn join(args: &[&str]) -> Result<(), String> {
         "请核对空间 {space:?}、工作目录 {workdir_text:?} 和机器指纹 {}。确认无误后在网页批准。",
         machine.fingerprint()
     );
-    println!("注意：「共用电脑」模式无沙箱隔离。本机当前用户环境、已登录 CLI 与上述工作目录将供该空间成员共用。");
+    println!(
+        "注意：「共用电脑」模式无沙箱隔离。本机当前用户环境、已登录 CLI 与上述工作目录将供该空间成员共用。"
+    );
     print!("确认知晓风险并将本机绑定到此空间？输入 yes 继续 ");
     io::stdout().flush().map_err(|_| "终端不可写")?;
     input.clear();
@@ -87,7 +89,9 @@ fn join(args: &[&str]) -> Result<(), String> {
     if once {
         return Ok(());
     }
-    println!("正在前台保持在线并等待空间任务，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。");
+    println!(
+        "正在前台保持在线并等待空间任务，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。"
+    );
     foreground(&machine, &path, true)
 }
 
@@ -105,7 +109,10 @@ fn maintain(machine: &Machine, path: &Path, background: bool) -> Result<(), Erro
         let mut backoff = 3;
         match machine.poll_task(path) {
             Ok(Some(task)) => {
-                eprintln!("收到空间任务 {}（{}），开始在工作目录执行…", task.run, task.engine);
+                eprintln!(
+                    "收到空间任务 {}（{}），开始在工作目录执行…",
+                    task.run, task.engine
+                );
                 let outcome = machine::runner::execute(machine, path, &task)?;
                 if let Err(e) = machine.finish_task(path, &task.run, &outcome) {
                     if matches!(e, Error::Revoked) {

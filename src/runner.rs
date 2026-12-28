@@ -300,10 +300,7 @@ pub fn parse_output(
                     thread = Some(t.to_owned());
                 }
             }
-            let text = codex_answer
-                .unwrap_or("")
-                .trim()
-                .to_owned();
+            let text = codex_answer.unwrap_or("").trim().to_owned();
             if text.is_empty() {
                 return Err("failed".into());
             }
