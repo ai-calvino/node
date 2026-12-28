@@ -1,0 +1,331 @@
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize, Deserialize)]
+pub struct Machine {
+    server: String,
+    id: String,
+    token: String,
+    #[serde(skip, default = "agent")]
+    http: ureq::Agent,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(12))
+        .build()
+}
+
+#[derive(Deserialize)]
+pub struct Reply {
+    state: String,
+    name: Option<String>,
+    space: Option<String>,
+    fingerprint: Option<String>,
+}
+
+pub enum Mode {
+    Run,
+    Status,
+    Leave,
+}
+pub enum Error {
+    Revoked,
+    Unavailable,
+    Denied,
+}
+impl Error {
+    fn description(&self) -> String {
+        match self {
+            Self::Revoked => "授权已撤销、无效或配对已过期",
+            Self::Unavailable => "暂时无法联系 Calvino，请检查网络和服务地址",
+            Self::Denied => "服务器拒绝了本次操作，请检查配对码和机器状态",
+        }
+        .into()
+    }
+}
+
+fn valid_room(id: &str) -> bool {
+    id.strip_prefix("private_").is_some_and(|s| {
+        (36..=64).contains(&s.len())
+            && s.bytes()
+                .all(|c| c == b'-' || c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+fn secret(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+pub fn check_server(server: &str) -> Result<(), String> {
+    if server == "https://ai.calvino.top" {
+        return Ok(());
+    }
+    if let Some(host) = server
+        .strip_prefix("https://")
+        .and_then(|s| s.strip_suffix(".preview.calvino.top"))
+        && host.len() == 24
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if server
+        .strip_prefix("http://127.0.0.1:")
+        .is_some_and(|s| s.parse::<u16>().is_ok())
+    {
+        return Ok(());
+    }
+    Err("仅允许 Calvino HTTPS 站点，请从空间设置复制命令".into())
+}
+
+pub fn identity_path() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or("缺少 HOME")?;
+    let dir = PathBuf::from(home).join(".local/state/calvino-node");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| "无法创建机器配置目录")?;
+    let info = dir.symlink_metadata().map_err(|_| "无法访问机器配置目录")?;
+    if !info.is_dir() || info.permissions().mode() & 0o077 != 0 {
+        return Err("机器配置目录必须是当前用户的私有目录，权限 0700".into());
+    }
+    Ok(dir.join("identity.json"))
+}
+
+impl Machine {
+    pub fn fingerprint(&self) -> String {
+        format!("{:x}", Sha256::digest(self.token.as_bytes()))[..16].to_string()
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|_| "没有本机配对信息，请先运行 calvino node join")?;
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.len() > 2048
+        {
+            return Err("机器凭据必须是私有的普通文件，权限 0600".into());
+        }
+        let device: Machine =
+            serde_json::from_slice(&fs::read(path).map_err(|_| "读取机器凭据失败")?)
+                .map_err(|_| "机器凭据格式无效")?;
+        check_server(&device.server)?;
+        if !valid_room(&device.id) || !secret(&device.token) {
+            return Err("机器凭据无效".into());
+        }
+        Ok(device)
+    }
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let data = serde_json::to_vec(self).map_err(|_| "无法保存机器凭据")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| "无法写入凭据，请检查权限和已有绑定")?;
+        if file.write_all(&data).and_then(|_| file.sync_all()).is_err() {
+            let _ = fs::remove_file(path);
+            return Err("保存机器凭据失败".into());
+        }
+        Ok(())
+    }
+    fn clear(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if Self::load(path)?.token == self.token {
+            fs::remove_file(path).map_err(|_| "清除本地凭据失败")?;
+        }
+        Ok(())
+    }
+    fn send(&self, body: serde_json::Value) -> Result<Reply, Error> {
+        let response = self
+            .http
+            .post(&format!("{}/api/family/node", self.server))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_json(body);
+        match response {
+            Ok(resp) if resp.status() == 200 => {
+                serde_json::from_reader(resp.into_reader().take(4096)).map_err(|_| Error::Denied)
+            }
+            Err(ureq::Error::Status(403, resp)) if resp.content_type() == "application/json" => {
+                Err(Error::Revoked)
+            }
+            Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(429 | 500..=599, _)) => {
+                Err(Error::Unavailable)
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+    pub fn request(&self, op: &str) -> Result<Reply, Error> {
+        self.send(json!({"id":self.id,"op":op}))
+    }
+    pub fn claim(server: &str, name: &str, code: &str) -> Result<(Self, String), String> {
+        check_server(server)?;
+        if name.is_empty()
+            || name.len() > 63
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(
+                "机器名称须以字母或数字开头，仅可包含字母、数字、点、下划线和连字符，最多 63 位"
+                    .into(),
+            );
+        }
+        let (id, ticket) = code
+            .split_once('.')
+            .filter(|(id, ticket)| valid_room(id) && secret(ticket))
+            .ok_or("配对码格式无效")?;
+        let mut entropy = [0u8; 32];
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut entropy))
+            .map_err(|_| "设备随机源不可用")?;
+        let device = Self {
+            server: server.to_owned(),
+            id: id.to_owned(),
+            token: entropy.iter().map(|b| format!("{b:02x}")).collect(),
+            http: agent(),
+        };
+        let reply = device
+            .send(json!({"op":"claim","id":id,"name":name,"ticket":ticket}))
+            .map_err(|e| e.description())?;
+        if reply.state != "claimed" || reply.fingerprint.as_deref() != Some(&device.fingerprint()) {
+            return Err("服务器返回的机器指纹不匹配".into());
+        }
+        Ok((device, reply.space.ok_or("没有收到空间名称")?))
+    }
+    pub fn activate(&self, path: &Path, once: bool) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            match self.request("status") {
+                Ok(r) if r.state == "approved" => break,
+                Ok(r) if r.state == "claimed" => {}
+                Err(Error::Unavailable) => {}
+                Err(e) => return Err(e.description()),
+                _ => return Err("未知配对状态".into()),
+            }
+            if start.elapsed() > Duration::from_secs(300) {
+                return Err("配对超时，请重新生成配对码".into());
+            }
+            sleep(Duration::from_secs(3))
+        }
+        if let Err(e) = self.save(path) {
+            let _ = self.request("leave");
+            return Err(e);
+        }
+        let first = self.request("heartbeat").map_err(|e| e.description())?;
+        if first.state != "online" {
+            return Err("未确认首个心跳，请运行 calvino node status".into());
+        }
+        println!("机器已上线。");
+        if once {
+            return Ok(());
+        }
+        println!("正在前台发送心跳，按 Ctrl+C 停止。下次运行 calvino node run 可恢复连接。");
+        sleep(Duration::from_secs(25));
+        self.execute(Mode::Run, path)
+    }
+    pub fn execute(&self, mode: Mode, path: &Path) -> Result<(), String> {
+        let op = match mode {
+            Mode::Run => "heartbeat",
+            Mode::Status => "status",
+            Mode::Leave => "leave",
+        };
+        loop {
+            match self.request(op) {
+                Ok(reply) => match mode {
+                    Mode::Leave if reply.state == "empty" => {
+                        self.clear(path)?;
+                        println!("已解绑并清除本机凭据。");
+                        return Ok(());
+                    }
+                    Mode::Status => {
+                        println!(
+                            "服务 {}\n空间 {:?}\n机器 {:?}\n指纹 {}\n状态 {}",
+                            self.server,
+                            reply.space.unwrap_or_default(),
+                            reply.name.unwrap_or_default(),
+                            self.fingerprint(),
+                            reply.state
+                        );
+                        return Ok(());
+                    }
+                    Mode::Run if reply.state == "online" => {}
+                    _ => return Err("服务响应与当前操作不匹配".into()),
+                },
+                Err(Error::Revoked) => {
+                    self.clear(path)?;
+                    println!("机器已失去授权，已清除本机凭据。");
+                    return Ok(());
+                }
+                Err(Error::Unavailable) if matches!(mode, Mode::Run) => {
+                    eprintln!("暂时无法连接，稍后重试。")
+                }
+                Err(e) => return Err(e.description()),
+            }
+            sleep(Duration::from_secs(25))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pins_endpoints() {
+        assert!(check_server("https://ai.calvino.top").is_ok());
+        assert!(check_server("https://1234567890abcdef12345678.preview.calvino.top").is_ok());
+        for url in [
+            "http://ai.calvino.top",
+            "https://ai.calvino.top@elsewhere.test",
+            "https://a.preview.calvino.top",
+            "https://ai.calvino.top/redirect",
+            "https://ai.calvino.top:9000",
+        ] {
+            assert!(check_server(url).is_err())
+        }
+    }
+    #[test]
+    fn rejects_bad_inputs_before_network() {
+        for code in ["", "personal.x", "private_a.aaa"] {
+            assert!(Machine::claim("https://ai.calvino.top", "node", code).is_err())
+        }
+    }
+    #[test]
+    fn credentials_never_overwrite_other_bindings() {
+        let file = env::temp_dir().join(format!("calvino-{}-test", std::process::id()));
+        let machine = Machine {
+            server: "https://ai.calvino.top".into(),
+            id: format!("private_{}", "a".repeat(36)),
+            token: "b".repeat(64),
+            http: agent(),
+        };
+        machine.save(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(machine.save(&file).is_err());
+        assert_eq!(
+            Machine::load(&file).unwrap().fingerprint(),
+            machine.fingerprint()
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Machine::load(&file).is_err());
+        fs::remove_file(file).unwrap()
+    }
+}

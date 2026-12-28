@@ -1,0 +1,30 @@
+name: Node
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable fmt --check
+      - run: cargo +stable test --locked
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable build --release --locked
+      - if: runner.os != 'Windows'
+        run: tar -czf calvino-${{ matrix.name }}.tgz -C target/release calvino
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calvino-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && 'target/release/calvino.exe' || format('calvino-{0}.tgz', matrix.name) }}
+          if-no-files-found: error
