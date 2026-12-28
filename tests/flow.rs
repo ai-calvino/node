@@ -24,13 +24,14 @@ fn pair_reload_revoke() {
         server.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut token = None;
+        let mut workdir: Option<String> = None;
         for (op, state) in [
             ("claim", "claimed"),
             ("status", "approved"),
             ("heartbeat", "online"),
             ("status", "online"),
             ("status", "online"),
-            ("heartbeat", "revoked"),
+            ("pollTask", "revoked"),
         ] {
             let mut stream = loop {
                 if let Ok((s, _)) = server.accept() {
@@ -68,13 +69,17 @@ fn pair_reload_revoke() {
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["op"], op);
             assert_eq!(request["id"], id);
+            if op == "claim" {
+                workdir = request["workdir"].as_str().map(str::to_owned);
+                assert!(workdir.as_deref().is_some_and(|w| !w.is_empty()));
+            }
             let hash = format!("{:x}", Sha256::digest(auth.as_bytes()));
             let (status, reply) = if state == "revoked" {
                 ("403 Forbidden", json!({"status":403}))
             } else {
                 (
                     "200 OK",
-                    json!({"state":state,"space":"Demo","name":"demo","fingerprint":&hash[..16],"lastSeen":12345}),
+                    json!({"state":state,"space":"Demo","name":"demo","workdir":workdir,"fingerprint":&hash[..16],"lastSeen":12345}),
                 )
             };
             let body = reply.to_string();
@@ -124,7 +129,8 @@ fn pair_reload_revoke() {
     assert_eq!(status["state"], "online");
     assert_eq!(status["lastSeen"], 12345);
     assert_eq!(status["fingerprint"].as_str().unwrap().len(), 16);
-    assert_eq!(status.as_object().unwrap().len(), 6);
+    assert!(status["workdir"].as_str().is_some_and(|w| !w.is_empty()));
+    assert_eq!(status.as_object().unwrap().len(), 7);
     assert!(!status.to_string().contains("private_"));
     #[cfg(target_os = "linux")]
     {
