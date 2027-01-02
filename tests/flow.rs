@@ -14,9 +14,18 @@ use std::{
 
 #[test]
 fn pair_reload_revoke() {
+    exercise(false);
+}
+
+#[test]
+fn login_create_reload_revoke() {
+    exercise(true);
+}
+
+fn exercise(login: bool) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", server.local_addr().unwrap());
-    let home = std::env::temp_dir().join(format!("calvino-flow-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("calvino-flow-{}-{login}", std::process::id()));
     fs::create_dir(&home).unwrap();
     let id = format!("private_{}", "a".repeat(36));
     let code = format!("{}.{}", id, "c".repeat(64));
@@ -25,14 +34,23 @@ fn pair_reload_revoke() {
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut token = None;
         let mut workdir: Option<String> = None;
-        for (op, state) in [
-            ("claim", "claimed"),
+        let login_request = format!("1700000000000-{}", "f".repeat(48));
+        let enrollment: &[(&str, &str)] = if login {
+            &[
+                ("start", "waiting"),
+                ("status", "authorized"),
+                ("create", "created"),
+            ]
+        } else {
+            &[("claim", "claimed")]
+        };
+        for (op, state) in enrollment.iter().copied().chain([
             ("status", "approved"),
             ("heartbeat", "online"),
             ("status", "online"),
             ("status", "online"),
             ("pollTask", "revoked"),
-        ] {
+        ]) {
             let mut stream = loop {
                 if let Ok((s, _)) = server.accept() {
                     break s;
@@ -45,6 +63,11 @@ fn pair_reload_revoke() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut reader = BufReader::new(&stream);
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).unwrap();
+            let signing_in = matches!(state, "waiting" | "authorized" | "created");
+            let endpoint = if signing_in { "login" } else { "node" };
+            assert!(first_line.starts_with(&format!("POST /api/family/{endpoint} ")));
             let mut length = 0;
             let mut auth = String::new();
             for line in reader.by_ref().lines() {
@@ -68,14 +91,34 @@ fn pair_reload_revoke() {
             reader.read_exact(&mut body).unwrap();
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["op"], op);
-            assert_eq!(request["id"], id);
-            if op == "claim" {
+            if !signing_in {
+                assert_eq!(request["id"], id);
+            } else if op == "start" {
+                assert_eq!(request["label"], "Demo");
+                assert_eq!(request["machine"], "demo");
+            } else {
+                assert_eq!(request["request"], login_request);
+                if op == "create" {
+                    assert_eq!(request["ack"], true);
+                    assert!(request.get("owner").is_none());
+                }
+            }
+            if matches!(op, "claim" | "start") {
                 workdir = request["workdir"].as_str().map(str::to_owned);
                 assert!(workdir.as_deref().is_some_and(|w| !w.is_empty()));
             }
             let hash = format!("{:x}", Sha256::digest(auth.as_bytes()));
             let (status, reply) = if state == "revoked" {
                 ("403 Forbidden", json!({"status":403}))
+            } else if signing_in {
+                let response = match state {
+                    "waiting" => json!({"state":state, "request":login_request}),
+                    "authorized" => {
+                        json!({"state":state, "owner":"Test Owner", "account":"123456789abc"})
+                    }
+                    _ => json!({"state":state,"id":id,"fingerprint":&hash[..16]}),
+                };
+                ("200 OK", response)
             } else {
                 (
                     "200 OK",
@@ -87,8 +130,11 @@ fn pair_reload_revoke() {
         }
     });
     let invoke = |args: &[&str], input: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_calvino"))
-            .arg("node")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_calvino"));
+        if args.first() != Some(&"login") {
+            cmd.arg("node");
+        }
+        let mut child = cmd
             .args(args)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -113,11 +159,34 @@ fn pair_reload_revoke() {
             .status
             .success()
     );
-    let joined = invoke(
-        &["join", "--server", &address, "--once"],
-        &format!("{code}\nyes\n"),
-    );
+    let joined = if login {
+        invoke(
+            &[
+                "login",
+                "--no-browser",
+                "--server",
+                &address,
+                "--name",
+                "demo",
+                "--space",
+                "Demo",
+                "--once",
+            ],
+            "yes\n",
+        )
+    } else {
+        invoke(
+            &["join", "--server", &address, "--once"],
+            &format!("{code}\nyes\n"),
+        )
+    };
     assert!(joined.status.success(), "{joined:?}");
+    if login {
+        let output = String::from_utf8_lossy(&joined.stdout);
+        assert!(output.contains("Test Owner"));
+        assert!(output.contains("/settings/members"));
+        assert!(!output.contains("配对码"));
+    }
     assert!(
         invoke(&["run", "--background", "0000000000000000"], "")
             .status

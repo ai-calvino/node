@@ -1,6 +1,7 @@
 //! Blocking machine enrollment API. Desktop callers should schedule calls off the UI thread.
 #[cfg(windows)]
 mod dpapi;
+pub mod login;
 pub mod runner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -193,9 +194,19 @@ pub fn identity_path() -> Result<PathBuf, String> {
     }))
 }
 
+fn new_token() -> Result<String, String> {
+    let mut entropy = [0u8; 32];
+    getrandom::getrandom(&mut entropy).map_err(|_| "设备随机源不可用")?;
+    Ok(entropy.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fingerprint(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))[..16].to_string()
+}
+
 impl Machine {
     pub fn fingerprint(&self) -> String {
-        format!("{:x}", Sha256::digest(self.identity.token.as_bytes()))[..16].to_string()
+        fingerprint(&self.identity.token)
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -299,13 +310,11 @@ impl Machine {
             .split_once('.')
             .filter(|(id, ticket)| valid_room(id) && secret(ticket))
             .ok_or("配对码格式无效")?;
-        let mut entropy = [0u8; 32];
-        getrandom::getrandom(&mut entropy).map_err(|_| "设备随机源不可用")?;
         let device = Self {
             identity: Identity {
                 server: server.to_owned(),
                 id: id.to_owned(),
-                token: entropy.iter().map(|b| format!("{b:02x}")).collect(),
+                token: new_token()?,
                 workdir: Some(workdir.clone()),
             },
             http: agent(),
